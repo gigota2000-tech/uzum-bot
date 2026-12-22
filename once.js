@@ -9,6 +9,7 @@ const CONFIRM = process.env.CONFIRM === "1";
 const CREATE_INVOICE = process.env.CREATE_INVOICE === "1";
 const MAX_CONFIRM = Number(process.env.MAX_CONFIRM || 1);
 const SELLER_ID = process.env.SELLER_ID || "";
+const MAX_SLOT_PRICE = Number(process.env.MAX_SLOT_PRICE || 0); // не берём слоты дороже (цена за заказ)
 const QUIET = process.env.QUIET !== "0"; // по умолчанию в журнале нет номеров заказов и адресов
 const shopIds = (process.env.UZUM_SHOP_IDS || "").split(",").map((s) => s.trim()).filter(Boolean);
 
@@ -68,8 +69,19 @@ async function post(path, body) {
 }
 
 function errText(r) {
-  const e = r.json?.errors?.[0];
-  return e ? `${e.code || ""} ${e.message || ""}`.trim() : r.text.slice(0, 200);
+  const list = r.json?.errors;
+  if (!Array.isArray(list) || !list.length) return r.text.slice(0, 200).replace(/\d{5,}/g, "…");
+  return list
+    .slice(0, 3)
+    .map((e) => {
+      let extra = "";
+      try {
+        if (e.payload && Object.keys(e.payload).length)
+          extra = " " + JSON.stringify(e.payload).replace(/\d{5,}/g, "…").slice(0, 300);
+      } catch {}
+      return `${e.code || ""} ${e.message || ""}${extra}`.trim();
+    })
+    .join(" | ");
 }
 
 async function ordersByStatus(status) {
@@ -185,9 +197,33 @@ async function invoicePart() {
     log("Свободных тайм-слотов нет.");
     return;
   }
-  const slot = slots[slots.length - 1]; // самый поздний слот до срока
-  log(`Тайм-слотов: ${slots.length}. Поля слота: ${Object.keys(slot).join(", ")}`);
-  const timeSlotUuid = slot.uuid ?? slot.id ?? slot.timeSlotUuid;
+  log(`Тайм-слотов: ${slots.length}`);
+  const need = ids.length;
+  const price = (x) => Number(x.acceptancePricePerOrder ?? 0) || 0;
+  const usable = slots.filter(
+    (x) => (x.uuid ?? x.id) && (x.remainingCapacity === undefined || Number(x.remainingCapacity) >= need)
+  );
+  if (!usable.length) {
+    log("Нет слотов с достаточной свободной вместимостью.");
+    return;
+  }
+  // сначала самый дешёвый, потом не прайм-тайм, потом самый поздний
+  usable.sort(
+    (a, b) =>
+      price(a) - price(b) ||
+      Number(!!a.acceptancePrimetime) - Number(!!b.acceptancePrimetime) ||
+      new Date(b.timeFrom) - new Date(a.timeFrom)
+  );
+  const slot = usable[0];
+  log(
+    `Выбран слот: свободно ${slot.remainingCapacity}/${slot.capacity}, цена за заказ ${slot.acceptancePricePerOrder}, ` +
+      `итого ${slot.acceptancePriceTotal}, прайм-тайм: ${slot.acceptancePrimetime}`
+  );
+  if (price(slot) > MAX_SLOT_PRICE) {
+    log(`Самый дешёвый слот платный (${price(slot)} за заказ, допустимо ${MAX_SLOT_PRICE}). Накладную не создаю.`);
+    return;
+  }
+  const timeSlotUuid = slot.uuid ?? slot.id;
 
   let sellerId = SELLER_ID ? Number(SELLER_ID) : undefined;
   if (!sellerId) {
