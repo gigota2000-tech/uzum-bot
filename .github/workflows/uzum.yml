@@ -26,6 +26,6 @@ jobs:
         env:
           UZUM_TOKEN: ${{ secrets.UZUM_TOKEN }}
           UZUM_SHOP_IDS: "92285,94304,96811,113349,140489"
-          CONFIRM: "0"
+          CONFIRM: "1"
           MAX_CONFIRM: "1"
           QUIET: "1"
