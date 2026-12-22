@@ -28,4 +28,6 @@ jobs:
           UZUM_SHOP_IDS: "92285,94304,96811,113349,140489"
           CONFIRM: "1"
           MAX_CONFIRM: "1"
+          CREATE_INVOICE: "1"
+          SELLER_ID: ""
           QUIET: "1"
