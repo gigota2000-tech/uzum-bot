@@ -1,0 +1,31 @@
+name: Uzum
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: uzum
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Проверить заказы
+        run: node once.js
+        env:
+          UZUM_TOKEN: ${{ secrets.UZUM_TOKEN }}
+          UZUM_SHOP_IDS: "92285,94304,96811,113349,140489"
+          CONFIRM: "0"
+          MAX_CONFIRM: "1"
+          QUIET: "1"
