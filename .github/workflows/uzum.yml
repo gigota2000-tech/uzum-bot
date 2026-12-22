@@ -29,5 +29,6 @@ jobs:
           CONFIRM: "1"
           MAX_CONFIRM: "1"
           CREATE_INVOICE: "1"
-          SELLER_ID: ""
+          SELLER_ID: "353281"
+          MAX_SLOT_PRICE: "0"
           QUIET: "1"
