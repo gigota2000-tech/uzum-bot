@@ -1,9 +1,14 @@
 // Разовая проверка для GitHub Actions: один проход и выход.
-// Настройки берутся из переменных окружения (см. uzum.yml).
+// 1) подтверждает новые заказы, если есть место в нужных пунктах (CONFIRM=1)
+// 2) создаёт накладную для заказов "в сборке" в первом подходящем пункте (CREATE_INVOICE=1)
+import { createHash } from "node:crypto";
+
 const BASE = "https://api-seller.uzum.uz/api/seller-openapi";
 const TOKEN = process.env.UZUM_TOKEN;
 const CONFIRM = process.env.CONFIRM === "1";
+const CREATE_INVOICE = process.env.CREATE_INVOICE === "1";
 const MAX_CONFIRM = Number(process.env.MAX_CONFIRM || 1);
+const SELLER_ID = process.env.SELLER_ID || "";
 const QUIET = process.env.QUIET !== "0"; // по умолчанию в журнале нет номеров заказов и адресов
 const shopIds = (process.env.UZUM_SHOP_IDS || "").split(",").map((s) => s.trim()).filter(Boolean);
 
@@ -34,6 +39,7 @@ async function fetchRetry(url, opts) {
 }
 
 const headers = { Authorization: TOKEN, Accept: "application/json", "Accept-Language": "uz" };
+let left = null;
 
 async function get(path, query = {}) {
   const url = new URL(BASE + path);
@@ -45,11 +51,16 @@ async function get(path, query = {}) {
   const text = await res.text();
   let json = null;
   try { json = JSON.parse(text); } catch {}
-  return { status: res.status, json, text, left: res.headers.get("x-ratelimit-remaining-per-day") };
+  left = res.headers.get("x-ratelimit-remaining-per-day") ?? left;
+  return { status: res.status, json, text };
 }
 
-async function post(path) {
-  const res = await fetchRetry(BASE + path, { method: "POST", headers });
+async function post(path, body) {
+  const res = await fetchRetry(BASE + path, {
+    method: "POST",
+    headers: body ? { ...headers, "Content-Type": "application/json" } : headers,
+    body: body ? JSON.stringify(body) : undefined,
+  });
   const text = await res.text();
   let json = null;
   try { json = JSON.parse(text); } catch {}
@@ -61,11 +72,11 @@ function errText(r) {
   return e ? `${e.code || ""} ${e.message || ""}`.trim() : r.text.slice(0, 200);
 }
 
-async function newOrders() {
+async function ordersByStatus(status) {
   const all = [];
   for (let page = 0; page < 10; page++) {
-    const r = await get("/v2/fbs/orders", { shopIds, status: "CREATED", scheme: "FBS", page, size: 50 });
-    if (r.status !== 200) throw new Error(`orders: HTTP ${r.status} ${errText(r)}`);
+    const r = await get("/v2/fbs/orders", { shopIds, status, scheme: "FBS", page, size: 50 });
+    if (r.status !== 200) throw new Error(`orders ${status}: HTTP ${r.status} ${errText(r)}`);
     const orders = r.json?.payload?.orders ?? [];
     all.push(...orders);
     if (orders.length < 50) break;
@@ -75,8 +86,8 @@ async function newOrders() {
 
 async function pointsFor(ids) {
   const r = await get("/v1/fbs/invoice/dop/drop-off-points", { customerOrderIds: ids });
-  if (r.status !== 200) return { error: `HTTP ${r.status} ${errText(r)}`, left: r.left };
-  return { points: r.json?.payload?.dropOffPoints ?? [], left: r.left };
+  if (r.status !== 200) return { error: `HTTP ${r.status} ${errText(r)}` };
+  return { points: r.json?.payload?.dropOffPoints ?? [] };
 }
 
 function pickPoint(points) {
@@ -104,36 +115,110 @@ async function confirmOrders(list) {
   }
 }
 
-log(`Режим: ${CONFIRM ? "ПОДТВЕРЖДЕНИЕ (макс. " + MAX_CONFIRM + ")" : "только просмотр"}`);
-const orders = await newOrders();
-orders.sort((a, b) => new Date(a.acceptUntil) - new Date(b.acceptUntil));
-if (!orders.length) {
-  log("Новых заказов нет.");
-  process.exit(0);
-}
-log(`Новых заказов: ${orders.length}`);
-const ids = orders.map((o) => o.id);
-const all = await pointsFor(ids);
-let left = all.left;
-const pick = all.error ? null : pickPoint(all.points);
-if (all.error) log("Пункты приёма для всех заказов сразу: ошибка:", all.error);
+async function confirmPart() {
+  const orders = await ordersByStatus("CREATED");
+  orders.sort((a, b) => new Date(a.acceptUntil) - new Date(b.acceptUntil));
+  if (!orders.length) {
+    log("Новых заказов нет.");
+    return;
+  }
+  log(`Новых заказов: ${orders.length}`);
+  const ids = orders.map((o) => o.id);
+  const all = await pointsFor(ids);
+  const pick = all.error ? null : pickPoint(all.points);
+  if (all.error) log("Пункты приёма для всех заказов сразу: ошибка:", all.error);
 
-if (pick) {
-  log(`Можно принять все. Пункт №${pick.rank}: ${pick.name}`);
-  if (CONFIRM) await confirmOrders(orders);
-} else {
-  log("Для всех сразу в нужных пунктах места нет. Проверяю по одному (до 5 самых срочных).");
-  for (const o of orders.slice(0, 5)) {
-    const one = await pointsFor([o.id]);
-    left = one.left ?? left;
-    if (one.error) { log(`Заказ ${hide(o.id)}: ошибка: ${one.error}`); continue; }
-    const p1 = one.points.length ? pickPoint(one.points) : null;
-    if (p1) {
-      log(`Заказ ${hide(o.id)}: место есть. Пункт №${p1.rank}: ${p1.name}`);
-      if (CONFIRM) await confirmOrders([o]);
-    } else {
-      log(`Заказ ${hide(o.id)}: в нужных пунктах места нет`);
+  if (pick) {
+    log(`Можно принять все. Пункт №${pick.rank}: ${pick.name}`);
+    if (CONFIRM) await confirmOrders(orders);
+  } else {
+    log("Для всех сразу в нужных пунктах места нет. Проверяю по одному (до 5 самых срочных).");
+    for (const o of orders.slice(0, 5)) {
+      const one = await pointsFor([o.id]);
+      if (one.error) { log(`Заказ ${hide(o.id)}: ошибка: ${one.error}`); continue; }
+      const p1 = one.points.length ? pickPoint(one.points) : null;
+      if (p1) {
+        log(`Заказ ${hide(o.id)}: место есть. Пункт №${p1.rank}: ${p1.name}`);
+        if (CONFIRM) await confirmOrders([o]);
+      } else {
+        log(`Заказ ${hide(o.id)}: в нужных пунктах места нет`);
+      }
     }
   }
 }
+
+// Создание накладной для заказов "в сборке" без накладной
+async function invoicePart() {
+  const packing = (await ordersByStatus("PACKING")).filter((o) => !o.invoiceNumber);
+  if (!packing.length) {
+    log("Заказов в сборке без накладной нет.");
+    return;
+  }
+  packing.sort((a, b) => new Date(a.deliverUntil) - new Date(b.deliverUntil));
+  log(`Заказов в сборке без накладной: ${packing.length}`);
+
+  let ids = packing.map((o) => o.id);
+  let pick = null;
+  const all = await pointsFor(ids);
+  if (!all.error) pick = pickPoint(all.points);
+  if (!pick) {
+    // пробуем самый срочный заказ отдельно
+    const first = packing[0];
+    const one = await pointsFor([first.id]);
+    if (!one.error) pick = pickPoint(one.points);
+    ids = [first.id];
+  }
+  if (!pick) {
+    log("Для накладной в нужных пунктах места нет.");
+    return;
+  }
+  log(`Пункт для накладной: №${pick.rank} ${pick.name}`);
+  const dopId = pick.point.uuid;
+
+  const ts = await get("/v1/fbs/invoice/dop/time-slot", { dopId, sellerOrderIds: ids });
+  if (ts.status !== 200) {
+    log(`Тайм-слоты: ошибка HTTP ${ts.status} ${errText(ts)}`);
+    return;
+  }
+  const slots = ts.json?.payload?.timeSlots ?? [];
+  if (!slots.length) {
+    log("Свободных тайм-слотов нет.");
+    return;
+  }
+  const slot = slots[slots.length - 1]; // самый поздний слот до срока
+  log(`Тайм-слотов: ${slots.length}. Поля слота: ${Object.keys(slot).join(", ")}`);
+  const timeSlotUuid = slot.uuid ?? slot.id ?? slot.timeSlotUuid;
+
+  let sellerId = SELLER_ID ? Number(SELLER_ID) : undefined;
+  if (!sellerId) {
+    const s = await get("/v1/shops");
+    const raw = s.json?.payload ?? s.json;
+    const arr = Array.isArray(raw) ? raw : [];
+    if (arr[0]) {
+      log(`Поля магазина: ${Object.keys(arr[0]).join(", ")}`);
+      sellerId = arr[0].sellerId ?? undefined;
+    }
+  }
+
+  const body = {
+    orderIds: ids,
+    dropOffPointUuid: dopId,
+    idempotencyKey: createHash("sha1").update(ids.join(",") + dopId).digest("hex"),
+  };
+  if (timeSlotUuid) body.timeSlotUuid = timeSlotUuid;
+  if (sellerId) body.sellerId = sellerId;
+  log(`Создаю накладную. Поля запроса: ${Object.keys(body).join(", ")}`);
+
+  const r = await post("/v1/fbs/invoice", body);
+  if (r.status === 200) {
+    const num = r.json?.payload?.number ?? r.json?.payload?.id;
+    log(`НАКЛАДНАЯ СОЗДАНА, заказов: ${ids.length}, номер: ${hide(num)}`);
+  } else {
+    log(`Накладная не создана: HTTP ${r.status} ${errText(r)}`);
+  }
+}
+
+log(`Режим: подтверждение ${CONFIRM ? "ВКЛ (макс. " + MAX_CONFIRM + ")" : "выкл"}, накладные ${CREATE_INVOICE ? "ВКЛ" : "выкл"}`);
+await confirmPart();
+if (CREATE_INVOICE) await invoicePart();
 if (left != null) log("Осталось запросов на сегодня:", left);
